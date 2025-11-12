@@ -4,15 +4,14 @@ package com.example.demo.service;
 import com.example.demo.dto.SubscriptionDto;
 import com.example.demo.dto.SubscriptionPlanDto;
 import com.example.demo.exception.ResourceNotFoundException;
-import com.example.demo.model.Subscription;
-import com.example.demo.model.SubscriptionPlan;
-import com.example.demo.model.SubscriptionStatus;
-import com.example.demo.model.User;
+import com.example.demo.model.*;
+import com.example.demo.repository.PaymentRepository;
 import com.example.demo.repository.SubscriptionRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.List;
@@ -25,6 +24,9 @@ public class SubscriptionService {
 
     @Autowired
     private SubscriptionRepository subscriptionRepository;
+
+    @Autowired
+    private PaymentRepository paymentRepository;
 
     @Autowired
     private UserService userService;
@@ -177,5 +179,64 @@ public class SubscriptionService {
 
         subscription.setAutoRenewal(!subscription.getAutoRenewal());
         subscriptionRepository.save(subscription);
+    }
+
+    // payment related methods below
+
+    public boolean hasActiveSubscription(User user) {
+        Optional<Subscription> subscription = subscriptionRepository.findByUser(user);
+        return subscription.isPresent() && subscription.get().getStatus() == SubscriptionStatus.ACTIVE;
+    }
+
+    public SubscriptionDto createSubscriptionAfterPayment(User user, SubscriptionPlan plan, String stripePaymentIntentId) {
+        // Check if user already has an active subscription
+        Optional<Subscription> existingSubscription = subscriptionRepository.findByUser(user);
+        if (existingSubscription.isPresent() &&
+                existingSubscription.get().getStatus() == SubscriptionStatus.ACTIVE) {
+            throw new RuntimeException("User already has an active subscription");
+        }
+
+        Subscription subscription = new Subscription(user, plan);
+        subscription.setNextBillingDate(LocalDateTime.now().plusMonths(1));
+        // TODO: Add stripe_subscription_id field to Subscription entity
+        // subscription.setStripeSubscriptionId(stripePaymentIntentId);
+
+        Subscription savedSubscription = subscriptionRepository.save(subscription);
+        return new SubscriptionDto(savedSubscription);
+    }
+
+    public void processUpgradeAfterPayment(User user, String stripePaymentIntentId) {
+        // Get the payment to determine the new plan
+        Payment payment = paymentRepository.findByStripePaymentIntentId(stripePaymentIntentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Payment not found"));
+
+        // For now, we'll need to determine the new plan from the payment amount
+        // In a real implementation, you'd store this in payment metadata
+        Subscription subscription = subscriptionRepository.findByUser(user)
+                .orElseThrow(() -> new ResourceNotFoundException("No subscription found for user"));
+
+        // This is a simplified approach - in production, store the intended plan in payment metadata
+        BigDecimal priceDifference = payment.getAmount();
+        SubscriptionPlan currentPlan = subscription.getPlan();
+
+        // Determine new plan based on current plan and price difference
+        SubscriptionPlan newPlan = determineNewPlanFromUpgrade(currentPlan, priceDifference);
+
+        subscription.setPlan(newPlan);
+        subscription.setPrice(newPlan.getPrice());
+        subscriptionRepository.save(subscription);
+    }
+
+    private SubscriptionPlan determineNewPlanFromUpgrade(SubscriptionPlan currentPlan, BigDecimal priceDifference) {
+        // This is simplified logic - in production, store the target plan in payment metadata
+        BigDecimal newPrice = currentPlan.getPrice().add(priceDifference);
+
+        for (SubscriptionPlan plan : SubscriptionPlan.values()) {
+            if (plan.getPrice().compareTo(newPrice) == 0) {
+                return plan;
+            }
+        }
+
+        throw new RuntimeException("Unable to determine new plan from price difference");
     }
 }
